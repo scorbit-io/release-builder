@@ -28,6 +28,12 @@ PROJECT_NAME = os.environ.get("PROJECT_NAME", "")
 PROJECT_TYPE = os.environ.get("PROJECT_TYPE", "website")
 TARGET_NAME = os.environ.get("TARGET_NAME", "")
 TARGET_URL = os.environ.get("TARGET_URL", "")
+# "staging" or "production". Unset: staging when the target's name says so
+# (staging.scorbit.io, heartbeat-staging, sws-staging.scorbit.io).
+DEPLOY_ENVIRONMENT = os.environ.get("DEPLOY_ENVIRONMENT", "").lower() or (
+    "staging" if "staging" in TARGET_NAME.lower() else "production"
+)
+IS_STAGING = DEPLOY_ENVIRONMENT == "staging"
 
 github = requests.Session()
 github.headers = {
@@ -56,19 +62,37 @@ def build_message():
     icon = GITHUB_RUN_STATUS_ICON
     project = f"{PROJECT_NAME} {release['version']}".strip()
     project_link = f"[{project}]({release['compare_url']})"
-    run_link = f"[release {GITHUB_RUN_NUMBER}]({GITHUB_RUN_URL})"
+    run_link = f"[{'run' if IS_STAGING else 'release'} {GITHUB_RUN_NUMBER}]({GITHUB_RUN_URL})"
     target = TARGET_NAME
     target_link = f"[{target}]({TARGET_URL})"
     verb = "released" if PROJECT_TYPE == "package" else "deployed"
 
+    if IS_STAGING:
+        # A staging deploy lists every change since the last production
+        # release, so say plainly that none of it is in production yet.
+        since = compare_base(release["compare_url"])
+        since_text = f" (merged since {since})" if since else ""
+        if RELEASE_STATUS == "success":
+            icon = "🧪"  # 🚀 stays for production
+        summary = f"🧪 Staging, not production: {actor} {verb} {project} to {target}"
+        heading = f"{icon} *Staging deploy, not production.* {actor_link} {verb} {project_link} to {target_link} via {run_link}"
+        notes = f"**Waiting for the next production release{since_text}:**\n{release['notes']}"
+    else:
+        summary = f"🚀 Production: {actor} {verb} {project} to {target}"
+        heading = f"{icon} *Production.* {actor_link} {verb} {project_link} to {target_link} via {run_link}"
+        notes = release["notes"]
+
     if MESSAGE_TEMPLATE == "images":
+        # Staging would re-post every waiting PR's screenshots on each merge.
+        if IS_STAGING:
+            return
         images = get_images(release)
 
         if not images:
             return
 
         return {
-            "text": f"🚀 {actor} {verb} {project} to {target}",
+            "text": summary,
             "blocks": [
                 {
                     "type": "image",
@@ -90,16 +114,14 @@ def build_message():
     return {
         "username": actor,
         "icon_url": avatar_url,
-        "text": f"🚀 {actor} {verb} {project} to {target}",
+        "text": summary,
         "blocks": [
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": truncate_message(
-                        transform_markdown(
-                            f"{icon} {actor_link} {verb} {project_link} to {target_link} via {run_link}\n{release['notes']}"
-                        ),
+                        transform_markdown(f"{heading}\n{notes}"),
                     ),
                 },
             }
@@ -107,6 +129,12 @@ def build_message():
         "unfurl_links": False,
         "unfurl_media": False,
     }
+
+
+def compare_base(compare_url):
+    """The release a compare URL starts from: v1.17.199 in .../compare/v1.17.199...abc1234."""
+    match = regex.search(r"/compare/(.+?)\.\.\.", compare_url)
+    return match.group(1) if match else ""
 
 
 def find_images(text):
